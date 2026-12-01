@@ -34,7 +34,9 @@ func (p MatcherPlugin) IngressHandler(input converter.IngressMiddlewareInput) (*
 	if input.Path.Path != "" {
 		pathPattern := input.Path.Path
 
-		if *input.Path.PathType == v1.PathTypePrefix {
+		// ImplementationSpecific is treated as Prefix (fork behaviour): many Helm
+		// charts default to it with path "/", which must match everything.
+		if *input.Path.PathType == v1.PathTypePrefix || *input.Path.PathType == v1.PathTypeImplementationSpecific {
 			pathPattern = strings.TrimSuffix(pathPattern, "/")
 			if pathPattern == "" {
 				// Kubernetes Prefix "/" is match-all; Caddy path "/" is exact.

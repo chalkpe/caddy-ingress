@@ -53,10 +53,22 @@ func TestPathMatcherConvertToCaddyConfig(t *testing.T) {
 			expectedPath: `["/foo"]`,
 		},
 		{
-			name:         "implementation specific path matches verbatim",
+			name:         "implementation specific path is treated as prefix",
 			path:         "/foo",
 			pathType:     pathType(networkingv1.PathTypeImplementationSpecific),
-			expectedPath: `["/foo"]`,
+			expectedPath: `["/foo","/foo/*"]`,
+		},
+		{
+			name:         "implementation specific root path emits Caddy match-all pattern",
+			path:         "/",
+			pathType:     pathType(networkingv1.PathTypeImplementationSpecific),
+			expectedPath: `["/*"]`,
+		},
+		{
+			name:         "implementation specific glob path keeps the glob",
+			path:         "/*.txt",
+			pathType:     pathType(networkingv1.PathTypeImplementationSpecific),
+			expectedPath: `["/*.txt","/*.txt/*"]`,
 		},
 	}
 
@@ -132,5 +144,76 @@ func TestPrefixPathDoesNotMatchSiblingPrefix(t *testing.T) {
 		got, err := matchPath.MatchWithError(req)
 		require.NoError(t, err)
 		require.Equalf(t, c.want, got, "path %q", c.path)
+	}
+}
+
+func TestImplementationSpecificPathMatchesLikePrefix(t *testing.T) {
+	mp := MatcherPlugin{}
+
+	tests := []struct {
+		path  string
+		cases map[string]bool
+	}{
+		{
+			path: "/",
+			cases: map[string]bool{
+				"/":        true,
+				"/foo":     true,
+				"/foo/bar": true,
+			},
+		},
+		{
+			path: "/foo",
+			cases: map[string]bool{
+				"/foo":     true,
+				"/foo/":    true,
+				"/foo/bar": true,
+				"/foobar":  false,
+			},
+		},
+		{
+			// Caddy glob semantics are kept for globbed paths.
+			path: "/*.txt",
+			cases: map[string]bool{
+				"/index.txt":   true,
+				"/models.txt":  true,
+				"/index.html":  false,
+				"/a/index.txt": false,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		input := converter.IngressMiddlewareInput{
+			Ingress: &networkingv1.Ingress{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"caddy.ingress.kubernetes.io/disable-ssl-redirect": "true",
+					},
+				},
+			},
+			Path: networkingv1.HTTPIngressPath{
+				Path:     test.path,
+				PathType: pathType(networkingv1.PathTypeImplementationSpecific),
+			},
+			Route: &caddyhttp.Route{},
+		}
+
+		route, err := mp.IngressHandler(input)
+		require.NoError(t, err)
+
+		var matchPath caddyhttp.MatchPath
+		require.NoError(t, json.Unmarshal(route.MatcherSetsRaw[0]["path"], &matchPath))
+		require.NoError(t, matchPath.Provision(caddy.Context{}))
+
+		for reqPath, want := range test.cases {
+			req := httptest.NewRequest(http.MethodGet, reqPath, nil)
+			repl := caddy.NewReplacer()
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+
+			got, err := matchPath.MatchWithError(req)
+			require.NoError(t, err)
+			require.Equalf(t, want, got, "pattern %q, path %q", test.path, reqPath)
+		}
 	}
 }
