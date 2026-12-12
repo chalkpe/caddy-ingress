@@ -2,6 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	stderrors "errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -39,6 +42,20 @@ var matchLabels = map[string]string{
 // specialChars is a regex that matches all special characters except '-'.
 var specialChars = regexp.MustCompile(`[^\da-zA-Z-]+`)
 
+// leaseUnsafeChars matches everything a lowercased key may contain that is not
+// allowed in a Kubernetes object name segment.
+var leaseUnsafeChars = regexp.MustCompile(`[^a-z0-9]+`)
+
+const (
+	// leaseReadableMaxLen keeps the readable part well under the 253 character
+	// limit for object names, leaving room for the prefix and the hash suffix.
+	leaseReadableMaxLen = 200
+	leaseHashLen        = 16
+)
+
+// errLockHeld reports that another holder owns a lease that has not expired yet.
+var errLockHeld = stderrors.New("lock is held by another instance")
+
 // cleanKey strips all special characters that are not supported by kubernetes names and converts them to a '.'.
 // sequences like '.*.' are also converted to a single '.'.
 func cleanKey(key string, prefix string) string {
@@ -63,6 +80,30 @@ func (SecretStorage) CaddyModule() caddy.ModuleInfo {
 		ID:  "caddy.storage.secret_store",
 		New: func() caddy.Module { return new(SecretStorage) },
 	}
+}
+
+// leaseName converts a certmagic lock key into a valid Lease name (a lowercase
+// RFC 1123 subdomain). Keys may contain uppercase characters (e.g. ARI unique
+// identifiers are base64url), so the readable part is lowercased and a hash of
+// the original key keeps keys that differ only in case from sharing a Lease.
+func leaseName(key string) string {
+	readable := strings.Trim(leaseUnsafeChars.ReplaceAllString(strings.ToLower(key), "-"), "-")
+	if len(readable) > leaseReadableMaxLen {
+		readable = strings.TrimRight(readable[:leaseReadableMaxLen], "-")
+	}
+	sum := sha256.Sum256([]byte(key))
+	hash := hex.EncodeToString(sum[:])[:leaseHashLen]
+	if readable == "" {
+		return leasePrefix + hash
+	}
+	return leasePrefix + readable + "-" + hash
+}
+
+// isLockContention reports whether a lock attempt failed only because another
+// instance holds the lease or won a concurrent create/update. Any other error
+// (invalid name, permissions, API failures) will not resolve by waiting.
+func isLockContention(err error) bool {
+	return stderrors.Is(err, errLockHeld) || errors.IsConflict(err) || errors.IsAlreadyExists(err)
 }
 
 // Provisions the SecretStorage instance.
@@ -200,11 +241,15 @@ func (s *SecretStorage) Stat(ctx context.Context, key string) (certmagic.KeyInfo
 }
 
 func (s *SecretStorage) Lock(ctx context.Context, key string) error {
+	name := leaseName(key)
 	for {
-		_, err := s.tryAcquireOrRenew(ctx, cleanKey(key, leasePrefix), false)
+		_, err := s.tryAcquireOrRenew(ctx, name, false)
 		if err == nil {
-			go s.keepLockUpdated(ctx, cleanKey(key, leasePrefix))
+			go s.keepLockUpdated(ctx, name)
 			return nil
+		}
+		if !isLockContention(err) {
+			return fmt.Errorf("acquiring lease %s for %s: %w", name, key, err)
 		}
 
 		select {
@@ -268,7 +313,7 @@ func (s *SecretStorage) tryAcquireOrRenew(ctx context.Context, key string, shoul
 	if currLer.HolderIdentity != "" &&
 		currLer.RenewTime.Add(leaseDuration).After(now.Time) &&
 		currLer.HolderIdentity != lock.Identity() {
-		return true, fmt.Errorf("lock is held by %v and has not yet expired", currLer.HolderIdentity)
+		return true, fmt.Errorf("%w: held by %v and has not yet expired", errLockHeld, currLer.HolderIdentity)
 	}
 
 	// 3. We're going to try to update the existing one
@@ -280,12 +325,12 @@ func (s *SecretStorage) tryAcquireOrRenew(ctx context.Context, key string, shoul
 	}
 
 	if err = lock.Update(ctx, ler); err != nil {
-		return true, fmt.Errorf("failed to update lock: %v", err)
+		return true, fmt.Errorf("failed to update lock: %w", err)
 	}
 	return false, nil
 }
 
 func (s *SecretStorage) Unlock(ctx context.Context, key string) error {
-	err := s.kubeClient.CoordinationV1().Leases(s.Namespace).Delete(context.TODO(), cleanKey(key, leasePrefix), metav1.DeleteOptions{})
+	err := s.kubeClient.CoordinationV1().Leases(s.Namespace).Delete(context.TODO(), leaseName(key), metav1.DeleteOptions{})
 	return err
 }
